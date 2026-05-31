@@ -1,0 +1,1009 @@
+---
+title: "Heart Disease: From EDA to Machine Learning and beyond"
+author: "Shadi Farzankia, Mina Aminpour, Zoha Karimzadeh"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+---
+
+```{r setup, echo=FALSE, include=FALSE}
+knitr::opts_chunk$set(
+  message = FALSE, warning = FALSE, error=TRUE
+)
+
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+
+req <- c(
+  "tidyverse","janitor","skimr","naniar","corrplot",
+  "tidymodels","themis","doParallel","vip",
+  "DALEX", "DALEXtra", "ingredients", "iBreakDown", "broom"
+)
+to_install <- setdiff(req, rownames(installed.packages()))
+if (length(to_install) > 0) install.packages(to_install)
+
+library(tidyverse)
+library(janitor)
+library(skimr)
+library(naniar)
+library(corrplot)
+library(DALEX)
+library(ingredients)
+library(iBreakDown)
+library(tidymodels)
+library(patchwork)
+library(themis)
+library(vip)
+library(parallel)
+library(doParallel)
+tidymodels_prefer()
+set.seed(123)
+```
+
+# Introduction
+
+Heart disease remains one of the leading causes of mortality worldwide, making early detection and accurate risk assessment a critical task in clinical decision support. Advances in machine learning provide powerful tools for analyzing multivariate clinical data and identifying complex patterns that may not be evident through traditional statistical analysis alone. However, in medical applications, predictive performance must be balanced with interpretability, as clinicians require transparent and trustworthy explanations to support decision-making.
+
+This project presents an end-to-end machine learning workflow for the classification of heart disease using clinical and demographic patient data. Starting from raw data ingestion, the analysis proceeds through systematic data cleaning, exploratory data analysis (EDA), and principled handling of missing values and feature types. The target variable is recoded into a binary outcome (healthy vs. unhealthy) to reflect a clinically meaningful diagnostic task and to address class imbalance present in the original severity labels.
+
+Multiple classification models are evaluated under a unified preprocessing framework using the tidymodels ecosystem. Logistic Regression is employed as an interpretable linear baseline, while Random Forest and Support Vector Machines with a radial basis function (RBF) kernel are used to capture potential non-linear relationships and interactions among predictors. Models are trained and tuned using stratified cross-validation, with performance assessed through a comprehensive set of threshold-dependent and threshold-independent metrics, including ROC AUC, precision–recall AUC, sensitivity, specificity, and log loss. A fixed decision threshold is applied during final evaluation to ensure a fair comparison across models.
+
+Beyond predictive accuracy, this study places strong emphasis on model interpretability. To this end, model-agnostic explainable AI (XAI) techniques are applied to the selected Random Forest and SVM models. Global feature importance is examined using permutation-based methods, partial dependence plots are used to analyze marginal feature effects, and local explanations (SHAP values) are generated to interpret individual predictions. This multi-level interpretability analysis allows us to connect population-level patterns with patient-specific decision logic.
+
+Overall, this work demonstrates how modern machine learning methods can be combined with rigorous evaluation and explainable AI techniques to produce models that are not only accurate, but also transparent and clinically interpretable. The results highlight the trade-offs between model complexity, performance, and stability, and provide insights into the key factors influencing heart disease risk in the analyzed dataset.
+
+# Data Description
+
+This dataset contains multivariate clinical data used for machine learning research in heart disease prediction. Although the original Cleveland heart disease database includes 76 attributes, published studies typically focus on a subset of 14 clinically relevant variables. The primary task for this dataset is to use patient characteristics and medical test results to determine whether a patient has heart disease and to analyze risk factors that may contribute to its presence and severity.
+
+The Cleveland dataset is the most commonly used among researchers for training and evaluating heart disease classification models.
+
+
+| **Variable** | **Description **                                                                                      |
+| ------------ | ------------------------------------------------------------------------------------------------- |
+| **age**      | Age of the patient in years                                                                       |
+| **origin**   | Source hospital or study location                                                                 |
+| **sex**      | Biological sex (Male / Female)                                                                    |
+| **cp**       | Chest pain type: typical angina, atypical angina, non-anginal pain, asymptomatic                  |
+| **trestbps** | Resting blood pressure (in mm Hg) measured at hospital admission                                  |
+| **chol**     | Serum cholesterol (in mg/dl)                                                                      |
+| **fbs**      | Fasting blood sugar indicator (TRUE if > 120 mg/dl)                                               |
+| **restecg**  | Resting electrocardiographic results: normal, ST-T wave abnormality, left ventricular hypertrophy |
+| **thalach**  | Maximum heart rate achieved during exercise                                                       |
+| **exang**    | Exercise-induced angina (TRUE / FALSE)                                                            |
+| **oldpeak**  | ST depression induced by exercise relative to rest                                                |
+| **slope**    | Slope of the peak exercise ST segment                                                             |
+| **ca**       | Number of major coronary vessels (0–3) visualized via fluoroscopy                                 |
+| **thal**     | Thalassemia status: normal, fixed defect, reversible defect                                       |
+| **num**      | Target variable describing heart disease severity (numeric class label)                           |
+| **source**   | Hospital or research center where the data was collected
+
+
+# Data Loading and Initial Exploration
+In this section, the heart disease dataset is imported and prepared for analysis. Column names are standardized to ensure consistency, and an initial exploratory overview is conducted to examine variable types, distributions, and missing values. This step provides an essential understanding of the dataset’s structure and quality before further preprocessing and modeling.
+
+```{r}
+DATA_PATH <- "data/heart.csv" 
+TARGET <- "target" #(classification label column)
+
+df_raw <- readr::read_csv(DATA_PATH) %>%
+clean_names()
+
+df_raw %>%
+skimr::skim()
+```
+
+#### Key obeservations:
+
+- Variables such as age, sex, cp, and target have no missing values, whereas ca, thal, and slope show substantial missingness, which requires imputation or exclusion in later analyses.
+
+- The average age of individuals is approximately 53.5 years with a standard deviation of 9.4 years, indicating moderate age dispersion.
+
+- chol and trestbps show wide ranges, suggesting high variability and possible outliers.
+
+- Binary variables such as sex, fbs, and exang show expected discrete distributions, while continuous variables like age and thalach appear more symmetrically distributed.
+
+## Missingness overview
+
+```{r missing-map, fig.width=12, fig.height=9, out.width="100%", fig.align="center"}
+naniar::vis_miss(df_raw) + ggtitle("Missingness map")
+```
+
+The missingness map reveals:
+
+- missing data are unevenly distributed across variables, with particularly high levels in ca, thal, and slope.
+
+- missing values tend to cluster within the same observations, suggesting a structured pattern of missingness rather than a purely random process
+
+- This visual evidence indicates that the data are unlikely to be Missing Completely at Random (MCAR), supporting the use of imputation or model-based approaches instead of complete-case analysis.
+
+
+## Class Distribution and Target Variable Recoding
+
+This section examines the distribution of the target variable after recoding it into a binary outcome (Healthy vs. Unhealthy). Understanding class balance is important for selecting appropriate evaluation metrics and for interpreting model performance, particularly in the presence of potential class imbalance.
+
+```{r, echo=FALSE}
+df_raw %>%
+count(.data[[TARGET]]) %>%
+mutate(prop = n/sum(n)) %>%
+arrange(desc(n))
+```
+
+```{r, echo=FALSE}
+df_raw %>%
+  count(.data[[TARGET]]) %>%
+  ggplot(aes(x = factor(.data[[TARGET]]), y = n)) +
+  geom_col(fill = "#4C72B0") +
+  labs(
+    title = "Distribution of Target Variable (5 Severity Levels)",
+    x = "Disease severity level",
+    y = "Number of observations"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+#### key Observations
+
+- It represents increasing severity levels (as is typical in heart disease datasets).
+
+- Nearly half the observations (≈45%) fall into class 0
+
+- The most severe class (4) represents only 3% of the data. Models may ignore class 4 entirely without correction.
+
+- This supports treating the target as binary (healthy vs unhealthy) as we later do.
+
+```{r, echo=FALSE}
+df <- df_raw %>%
+  clean_names() %>% 
+  mutate(
+    !!TARGET := if_else(.data[[TARGET]] == 0, "Healthy", "Unhealthy"),
+    !!TARGET := factor(.data[[TARGET]], levels = c("Unhealthy", "Healthy"))
+  )
+```
+
+```{r}
+levels(df[[TARGET]])
+```
+```{r, echo=FALSE, target-binary-plot, fig.width=6, fig.height=4, fig.align="center"}
+df %>%
+  count(.data[[TARGET]]) %>%
+  ggplot(aes(x = .data[[TARGET]], y = n, fill = .data[[TARGET]])) +
+  geom_col(show.legend = FALSE) +
+  labs(
+    title = "Binary Outcome Distribution",
+    x = "Health status",
+    y = "Number of observations"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+# Exploratory Data Analysis (EDA)
+
+To address extensive missing data, the proportion of missing values was computed for each variable. Variables with more than 50% missing observations were excluded from the analysis, as such high levels of missingness can lead to unreliable imputations and unstable model estimates. The outcome variable was explicitly excluded from this filtering step to ensure it was retained regardless of missingness. This procedure reduces noise, limits potential bias introduced by excessive imputation, and improves overall data quality for subsequent analyses.
+
+```{r, echo=FALSE}
+missing_rate <- sapply(df, function(x) mean(is.na(x)))
+drop_cols <- names(missing_rate[missing_rate > 0.50])
+
+drop_cols <- setdiff(drop_cols, TARGET) 
+df <- df %>% select(-all_of(drop_cols))
+
+cat("Dropped columns (>50% missing):\n")
+```
+
+```{r, echo=FALSE}
+print(drop_cols)
+```
+
+
+Exploratory Data Analysis (EDA) was conducted to understand the distributional properties of the numeric variables and to identify potential data quality issues prior to modeling. First, histograms were generated for all numeric features to assess their overall distributions, detect skewness, and highlight the presence of extreme values.
+
+```{r, echo=FALSE}
+num_cols <- df %>%
+select(where(is.numeric)) %>%
+names()
+
+if(length(num_cols) > 0) {
+df %>%
+select(all_of(num_cols)) %>%
+pivot_longer(cols = everything(), names_to = "feature", values_to = "value") %>%
+ggplot(aes(x = value)) +
+geom_histogram(bins = 30) +
+facet_wrap(~feature, scales = "free", ncol = 3) +
+theme_minimal() +
+ggtitle("Histograms of numeric features")
+}
+```
+
+To improve interpretability, numeric variables were then separated into approximately continuous variables and discretely coded variables based on the number of distinct values. Histograms of continuous features were used to examine spread, shape, and potential non-normality, while bar plots were applied to numeric variables with a limited number of levels, treating them as categorical features.
+
+```{r, echo=FALSE}
+
+cont_num_cols <- df %>%
+  select(where(is.numeric)) %>%
+  select(where(~ dplyr::n_distinct(.x, na.rm = TRUE) > 10)) %>%  
+  names()
+
+df %>%
+  select(all_of(cont_num_cols)) %>%
+  pivot_longer(everything(), names_to = "feature", values_to = "value") %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30) +
+  facet_wrap(~feature, scales = "free", ncol = 3) +
+  theme_minimal() +
+  labs(title = "Histograms of continuous numeric features")
+```
+
+#### Key Observations
+
+- Age is well distributed with moderate variability and no extreme outliers.
+
+- Cholesterol levels vary widely across patients. The right tail suggests possible outliers or clinically severe cases, indicating that mean-based summaries may be misleading.
+
+- Maximum heart rate appears normally distributed with moderate dispersion, indicating consistent exercise response among patients.
+
+- Many patients show no ST depression, while a smaller subset exhibits elevated values associated with ischemia. The spike at zero suggests a zero-inflated distribution.
+
+- Most patients fall within clinically expected ranges, with some elevated readings indicating hypertension.
+
+
+```{r, echo=FALSE}
+cat_like_cols <- df %>%
+  select(where(is.numeric)) %>%
+  select(where(~ dplyr::n_distinct(.x, na.rm = TRUE) <= 10)) %>% 
+  names()
+
+df %>%
+  mutate(across(all_of(cat_like_cols), as.factor)) %>%
+  select(all_of(cat_like_cols)) %>%
+  pivot_longer(everything(), names_to = "feature", values_to = "value") %>%
+  ggplot(aes(x = value)) +
+  geom_bar() +
+  facet_wrap(~feature, scales = "free", ncol = 3) +
+  theme_minimal() +
+  labs(title = "Bar plots of categorical (coded) features", x = NULL, y = "count")
+```
+
+#### Key Observations
+
+- The categorical features show uneven class distributions, with some categories dominating others.
+
+- Several variables contain explicit missing values (NA), which appear as their own bars.
+
+- The imbalance across categories suggests that some levels may contribute limited information to predictive models.
+
+### Boxplots
+
+Finally, all numeric variables were standardized using z-scores and visualized using boxplots. This allowed for direct comparison across variables on a common scale and facilitated the identification of outliers and differences in variability. Together, these visualizations provide a comprehensive overview of the dataset’s numeric structure and inform subsequent preprocessing and modeling decisions.
+
+```{r, echo=FALSE}
+df %>%
+  select(where(is.numeric)) %>%
+  select(where(~ dplyr::n_distinct(.x, na.rm = TRUE) > 10)) %>%  #
+  mutate(across(everything(), ~ as.numeric(scale(.x)))) %>%
+  pivot_longer(everything(), names_to = "feature", values_to = "value") %>%
+  ggplot(aes(x = feature, y = value)) +
+  geom_boxplot() +
+  coord_flip() +
+  theme_minimal() +
+  ggtitle("Boxplots of continuous numeric features (z-score scaled)")
+```
+
+#### Key Observations
+
+- chol, oldpeak, and trestbps show many high-end outliers. This shows extreme clinical measurements exist and should not be blindly removed, as they may correspond to severe but valid cases.
+
+
+Below ensures that variables encoded as numbers but representing discrete categories are treated appropriately as categorical features, while truly continuous variables are analyzed using methods suitable for numeric data.
+
+```{r}
+print(cont_num_cols)
+print(cat_like_cols)
+```
+
+# Train/Test Split
+
+We convert categorical-like predictors to factors, then create a stratified 60/20/20 train–validation–test split. A stable row id is added to build a custom rsample validation split (val_set) so tidymodels can tune models on the training set and evaluate on the validation set without leakage. The final lines verify the split proportions.
+
+```{r, echo=FALSE}
+
+df <- df %>%
+  mutate(across(all_of(cat_like_cols), as.factor)) %>%
+  mutate(.row_id = row_number())  
+
+set.seed(123)
+split1 <- initial_split(df, prop = 0.60, strata = !!rlang::sym(TARGET))
+train <- training(split1)
+temp  <- testing(split1)
+
+split2 <- initial_split(temp, prop = 0.50, strata = !!rlang::sym(TARGET))
+valid <- training(split2)
+test  <- testing(split2)
+```
+
+```{r}
+nrow(train) / nrow(df)
+nrow(valid) / nrow(df)
+nrow(test)  / nrow(df)
+```
+
+
+## Recipe (Impute + Encode + Normalize + Outlier Handling)
+
+To prepare the data for modeling, we created a recipes pipeline that is fit only on the training set and then applied consistently to validation/test sets (to avoid data leakage). The recipe performs: 
+
+**(1)** Removal of zero-variance predictors.
+
+**(2)** Imputation of missing values using the median for numeric variables and the mode for categorical variables.
+
+**(3)** Mild outlier handling for numeric variables via winsorization by clipping values to the 1st and 99th percentiles.
+
+**(4)** One-hot encoding of categorical predictors.
+
+**(5)** Z-score normalization of numeric predictors.
+
+**(6)** An optional principal component analysis (PCA) step to retain 95% of explained variance (disabled in this analysis).
+
+```{r, echo=FALSE}
+train <- train %>% dplyr::select(-.row_id)
+valid <- valid %>% dplyr::select(-.row_id)
+test  <- test  %>% dplyr::select(-.row_id)
+```
+
+```{r}
+rec_base <- recipe(as.formula(paste(TARGET, "~ .")), data = train) %>%
+  step_zv(all_predictors()) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_impute_mode(all_nominal_predictors()) %>%
+  step_mutate(
+    across(
+      all_numeric_predictors(),
+      ~ scales::squish(.x, quantile(.x, c(0.01, 0.99), na.rm = TRUE))
+    )
+  ) %>%
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
+  step_normalize(all_numeric_predictors())
+
+use_pca <- FALSE 
+if (use_pca) { 
+  rec_used <- rec_base %>% step_pca(all_predictors(), -all_outcomes(), threshold = 0.95) 
+  } else { rec_used <- rec_base }
+```
+
+
+# Models + Workflows
+
+To evaluate predictive performance under different modeling assumptions, three classification algorithms were specified and trained using a common preprocessing workflow. Logistic regression was included as a transparent linear baseline model. Random Forest was employed as a flexible ensemble method capable of capturing non-linear relationships and feature interactions. Finally, a Support Vector Machine with a radial basis function (RBF) kernel was used to model complex non-linear decision boundaries, with regularization and kernel parameters tuned.
+
+Each model was combined with the same preprocessing recipe using tidymodels workflows, ensuring consistent data transformation, preventing data leakage, and enabling a principled and reproducible comparison of model performance.
+
+### Logistic Regression
+
+Logistic regression is a probabilistic classification model that estimates the probability of a binary outcome by applying a logistic (sigmoid) function to a linear combination of predictors. The model maps real-valued inputs to the \([0,1]\) interval, making the output interpretable as a class probability. Coefficients are estimated via maximum likelihood, and each coefficient quantifies the effect of a predictor on the log-odds of the outcome.
+
+Let \( \mathbf{x} = (x_1, x_2, \dots, x_p) \) be a vector of predictors. Logistic regression models the probability of the positive class as
+
+\[
+P(Y = 1 \mid \mathbf{x}) = \sigma(\beta_0 + \beta_1 x_1 + \cdots + \beta_p x_p),
+\]
+
+where \( \beta_0, \dots, \beta_p \) are model parameters and \( \sigma(\cdot) \) is the logistic (sigmoid) function:
+
+\[
+\sigma(z) = \frac{1}{1 + e^{-z}}.
+\]
+
+Equivalently, the model can be expressed in log-odds form as
+
+\[
+\log\left(\frac{P(Y = 1 \mid \mathbf{x})}{1 - P(Y = 1 \mid \mathbf{x})}\right)
+= \beta_0 + \beta_1 x_1 + \cdots + \beta_p x_p.
+\]
+
+Each coefficient \( \beta_j \) represents the change in the log-odds of the outcome associated with a one-unit increase in \( x_j \), holding all other predictors constant.
+
+
+```{r, echo=FALSE}
+mod_log <- logistic_reg() %>%
+set_engine("glm") %>%
+set_mode("classification")
+```
+
+
+### Random Forest 
+
+Random Forest is an ensemble learning method that combines predictions from multiple decision trees trained on bootstrapped samples of the data. By averaging across many decorrelated trees, the model reduces variance and improves generalization, making it well suited for capturing non-linear relationships and interactions between predictors.
+
+Let \( D = \{(\mathbf{x}_i, y_i)\}_{i=1}^n \) denote the training dataset. A Random Forest consists of an ensemble of \( B \) decision trees, each trained on a bootstrap sample of \( D \). At each split in a tree, a random subset of predictors is considered.
+
+For classification, the predicted class probability is obtained by averaging the predictions of the individual trees:
+
+\[
+\hat{P}(Y = 1 \mid \mathbf{x}) = \frac{1}{B} \sum_{b=1}^{B} \hat{P}_b(Y = 1 \mid \mathbf{x}),
+\]
+
+where \( \hat{P}_b(Y = 1 \mid \mathbf{x}) \) is the predicted probability from the \( b \)-th tree.  
+The final class prediction is typically determined by majority vote.
+
+
+```{r, echo=FALSE}
+mod_rf <- rand_forest(
+mtry = tune(),
+min_n = tune(),
+trees = 500
+) %>%
+set_engine("ranger", importance = "impurity") %>%
+set_mode("classification")
+```
+
+### SVM RBF (tuned)
+Support Vector Machines classify observations by finding a decision boundary that maximizes the margin between classes. The RBF kernel allows the model to capture non-linear relationships by implicitly mapping predictors into a higher-dimensional space. The regularization parameter (cost) controls the trade-off between margin width and classification errors, while the kernel parameter determines the flexibility of the decision boundary.
+
+Given training data \( \{(\mathbf{x}_i, y_i)\}_{i=1}^n \), where \( y_i \in \{-1, +1\} \), a Support Vector Machine seeks a decision function of the form
+
+\[
+f(\mathbf{x}) = \sum_{i=1}^{n} \alpha_i y_i K(\mathbf{x}_i, \mathbf{x}) + b,
+\]
+
+where \( \alpha_i \) are learned coefficients, \( b \) is an intercept, and \( K(\cdot,\cdot) \) is a kernel function.
+
+For the radial basis function (RBF) kernel,
+
+\[
+K(\mathbf{x}_i, \mathbf{x}_j) = \exp\left(-\gamma \lVert \mathbf{x}_i - \mathbf{x}_j \rVert^2\right),
+\]
+
+with \( \gamma > 0 \) controlling the kernel width.  
+The predicted class is determined by the sign of \( f(\mathbf{x}) \).
+
+```{r, echo=FALSE}
+mod_svm <- svm_rbf(
+  cost = tune(),
+  rbf_sigma = tune()
+) %>%
+  set_engine("kernlab") %>%
+  set_mode("classification")
+
+```
+
+```{r, echo=FALSE}
+wf_log <- workflow() %>% add_recipe(rec_used) %>% add_model(mod_log)
+wf_rf <- workflow() %>% add_recipe(rec_used) %>% add_model(mod_rf)
+wf_svm <- workflow() %>% add_recipe(rec_used) %>% add_model(mod_svm)
+```
+
+
+# Resampling + Metrics
+
+Model performance was evaluated using stratified 5-fold cross-validation and a comprehensive set of classification metrics. In addition to overall accuracy and Cohen’s kappa, threshold-dependent measures such as sensitivity, specificity, precision, recall, and F1-score were included to capture different aspects of classification performance, particularly under class imbalance. Threshold-independent metrics, including ROC AUC and precision–recall AUC, were used to assess ranking performance across decision thresholds. Finally, log loss was computed to evaluate the quality of predicted probabilities. Together, these metrics provide a balanced and robust assessment of model performance.
+
+```{r, echo=FALSE}
+set.seed(123)
+folds <- vfold_cv(
+  train,
+  v = 5,
+  strata = !!rlang::sym(TARGET)
+)
+
+metric_set_all <- metric_set(
+  accuracy, kap, sens, spec, precision, recall, f_meas, roc_auc, pr_auc, mn_log_loss
+)
+```
+
+## Fit Baselines (LogReg)
+Logistic regression was fit as a baseline model using stratified 5-fold cross-validation on the training set, collecting a broad set of classification metrics and saving predictions for diagnostics.
+
+```{r, echo=FALSE}
+res_log <- fit_resamples(wf_log, resamples = folds, metrics = metric_set_all, control = control_resamples(save_pred = TRUE))
+
+collect_metrics(res_log)
+```
+
+#### Key Observations
+
+- Logistic Regression provides a strong and stable baseline: Accuracy ≈ 0.82 and F1 ≈ 0.83, indicating good overall classification quality.
+
+- The model favors detecting Unhealthy cases: Sensitivity (Recall) ≈ 0.84 is higher than Specificity ≈ 0.79, so it catches most unhealthy patients at the cost of more false positives among healthy patients.
+
+- Discrimination is solid: ROC AUC ≈ 0.90 (0.898) suggests good ranking ability, though it is not near-perfect.
+
+- The PR AUC ≈ 0.91 indicates good performance in terms of precision–recall trade-off, which is especially useful when the “Unhealthy” class is the focus.
+
+- Overall, this is a reliable interpretable baseline; remaining errors and the gap between sensitivity and specificity suggest that non-linear models (e.g., Random Forest / SVM) may still provide incremental gains.
+
+## Tune Random Forest + SVM
+
+ Random Forest and SVM models were then tuned via grid search using the same stratified cross-validation scheme. Tunable parameters were extracted from the respective workflows, the mtry parameter for Random Forest was finalized based on the number of predictors after preprocessing, and space-filling grids were used to efficiently explore the hyperparameter space. The best configurations were selected based on ROC AUC.
+ 
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+set.seed(123)
+
+rf_params  <- extract_parameter_set_dials(wf_rf)
+svm_params <- extract_parameter_set_dials(wf_svm)
+
+rec_prep <- prep(rec_used, training = train)
+train_x  <- juice(rec_prep) %>% dplyr::select(-all_of(TARGET))
+
+rf_params <- rf_params %>%
+  update(mtry = finalize(mtry(), train_x)) %>%  
+  update(min_n = min_n(c(2L, 30L)))   
+
+grid_rf <- grid_space_filling(rf_params, size = 25)
+grid_svm <- grid_space_filling(svm_params, size = 25)
+
+ctrl <- control_grid(save_pred = TRUE, verbose = TRUE)
+
+tune_rf <- suppressWarnings(
+  tune_grid(
+  wf_rf, resamples = folds,
+  grid = grid_rf, metrics = metric_set_all, control = ctrl
+ )
+)
+
+tune_svm <- suppressWarnings(
+  tune_grid(
+    wf_svm,
+    resamples = folds,
+    grid = grid_svm,
+    metrics = metric_set_all,
+    control = ctrl
+  )
+)
+```
+
+
+```{r}
+show_best(tune_svm, metric = "roc_auc")
+```
+
+#### Key Observations
+
+- The RBF-SVM achieves competitive cross-validated ROC AUC (≈ 0.90), comparable to the baseline Logistic Regression.
+
+- Performance varies across hyperparameter configurations, indicating moderate sensitivity to the choice of cost and kernel width (σ).
+
+- While the SVM benefits from greater flexibility, this does not translate into a clear performance gain over simpler models on this dataset.
+
+- Compared to Random Forest, the SVM shows no systematic advantage in predictive performance and slightly higher variability across folds.
+
+- Overall, the non-linear SVM is viable but not superior for this task and is therefore not selected as the final model.
+
+```{r}
+show_best(tune_rf, metric = "roc_auc")
+```
+
+#### Key Observations
+
+- Random Forest achieves the highest cross-validated ROC AUC (≈ 0.90) among the considered models, though the improvement over Logistic Regression is modest.
+
+- The low standard error across folds indicates stable performance and limited sensitivity to resampling variation.
+
+- Performance remains robust across different hyperparameter configurations, suggesting that tuning is not fragile and that the model generalizes consistently.
+
+- The selected values of mtry and min_n indicate moderately complex trees, supporting a favorable bias–variance trade-off.
+
+- Overall, Random Forest provides the best balance between predictive performance and stability, motivating its selection as the final model.
+
+### Comparison
+
+| Model               | ROC AUC  | Stability | Overall assessment                          |
+| ------------------- | ------------ | --------- | ------------------------------------------- |
+| Logistic Regression |    ~0.898    |  Medium   | Strong interpretable baseline               |
+| Random Forest       |    ~0.900    |   High    | Best overall balance of performance/stability |
+| SVM (RBF)           |    ~0.902    |  Medium–Low | Competitive but not superior               |
+
+
+# Finalize tuned models
+
+Following hyperparameter tuning, the optimal configurations for the Random Forest and SVM models were selected based on the highest ROC AUC observed on the validation resamples. These best-performing hyperparameter values were then used to finalize the corresponding workflows. Finalizing the workflows fixes the tuning parameters and produces fully specified preprocessing–model pipelines that can be trained on the full training set and evaluated on held-out data.
+
+```{r, echo=FALSE}
+best_rf <- select_best(tune_rf, metric = "roc_auc")
+best_svm <- select_best(tune_svm, metric = "roc_auc")
+
+final_rf_wf <- finalize_workflow(wf_rf, best_rf)
+final_svm_wf <- finalize_workflow(wf_svm, best_svm)
+
+```
+
+### Final Fit on Train + Evaluate on Test
+
+After model selection and workflow finalization, each model was refit on the full training data and evaluated on the held-out test set. The evaluation function generates both class predictions and predicted probabilities, which are then used to compute a confusion matrix and a comprehensive set of classification performance metrics. This final assessment provides an unbiased estimate of model generalization performance, as the test set was not used during preprocessing, tuning, or model selection.
+
+```{r, echo=FALSE}
+eval_on_test <- function(fitted_wf, test, TARGET, threshold = 0.5){
+
+  prob <- predict(fitted_wf, test, type = "prob")
+
+  pred <- prob %>%
+    mutate(.pred_class = factor(
+      if_else(.pred_Unhealthy >= threshold, "Unhealthy", "Healthy"),
+      levels = c("Unhealthy", "Healthy")
+    )) %>%
+    bind_cols(test %>% select(all_of(TARGET)) %>% rename(truth = all_of(TARGET)))
+
+  cm <- conf_mat(pred, truth = truth, estimate = .pred_class)
+
+  mets <- metric_set_all(
+    pred,
+    truth = truth,
+    estimate = .pred_class,
+    .pred_Unhealthy
+  )
+
+  list(pred = pred, confusion = cm, metrics = mets)
+}
+```
+
+
+```{r, echo=FALSE}
+train_valid <- bind_rows(train, valid)
+final_log <- fit(wf_log, data = train_valid)
+final_rf  <- fit(final_rf_wf, data = train_valid)
+final_svm <- fit(final_svm_wf, data = train_valid)
+
+svm_prob_test <- predict(final_svm, test, type = "prob")
+```
+
+```{r}
+summary(svm_prob_test$.pred_Unhealthy)
+table(svm_prob_test$.pred_Unhealthy > 0.5)
+
+```
+
+```{r, echo=FALSE}
+THRESHOLD <- 0.5
+out_log <- eval_on_test(final_log, test, TARGET, threshold = THRESHOLD)
+out_rf  <- eval_on_test(final_rf,  test, TARGET, threshold = THRESHOLD)
+out_svm <- eval_on_test(final_svm, test, TARGET, threshold = THRESHOLD)
+```
+
+### Confusion Matrix
+```{r}
+out_log$confusion
+```
+
+**Interpretation** – Logistic Regression exhibits balanced and conservative behavior. It correctly identifies most unhealthy patients (high sensitivity) while still maintaining reasonable specificity for healthy patients. The trade-off between false positives and false negatives is well controlled, making this model a reliable and interpretable baseline. Overall, Logistic Regression performs robustly without extreme bias toward either class.
+
+
+```{r}
+out_svm$confusion
+```
+
+**Interpretation** – The RBF-SVM produces meaningful predictions for both classes, with a tendency toward higher specificity compared to Logistic Regression. While it correctly identifies a substantial number of healthy patients, it misses a larger fraction of unhealthy cases, resulting in lower sensitivity. Overall, the SVM is a viable classifier, but its performance does not provide a clear advantage over simpler or more stable models in this setting.
+
+```{r}
+out_rf$confusion
+```
+
+**Interpretation** – Random Forest achieves the strongest overall balance between sensitivity and specificity. It correctly identifies the largest number of unhealthy patients while keeping misclassification of healthy individuals at a comparable level to Logistic Regression. This behavior reflects a favorable trade-off between false negatives and false positives, supporting Random Forest as the most reliable and robust predictive model among those considered.
+
+### Test-set performance summary
+
+```{r}
+out_log$metrics
+```
+
+**Interpretation**- Provides balanced and well-calibrated predictions, with competitive discrimination and the lowest log loss, confirming its role as a strong interpretable baseline.
+
+```{r}
+out_rf$metrics
+```
+
+**Interpretation**- Achieves the highest sensitivity and F1-score, prioritizing detection of unhealthy patients at the cost of reduced specificity, making it suitable for risk-sensitive prediction.
+
+```{r}
+out_svm$metrics
+```
+
+**Interpretation**- Produces competitive discrimination but lower sensitivity and higher log loss, offering no clear advantage over the other models.
+
+
+### Compare Models 
+Table X summarizes the test-set performance of the three final models using a common classification threshold (0.5). Metrics are reported for the held-out test data to enable a fair comparison across models.
+
+```{r, echo=FALSE}
+bind_rows(
+out_log$metrics %>% mutate(model = "Logistic Regression"),
+out_rf$metrics  %>% mutate(model = "Random Forest (tuned)"),
+out_svm$metrics %>% mutate(model = "SVM RBF (tuned)")
+) %>%
+select(model, .metric, .estimate) %>%
+arrange(.metric, desc(.estimate))
+
+```
+
+**Interpretation** — The test-set metric summary highlights consistent performance differences across models. Random Forest achieves the highest accuracy, F1-score, and Cohen’s κ, indicating superior overall classification quality and better balance between sensitivity and specificity. Logistic Regression performs competitively across all metrics and remains a strong interpretable baseline, with only a modest performance gap relative to Random Forest. The RBF-SVM, while functional, ranks lower across most metrics and does not provide a clear advantage in terms of accuracy, class balance, or agreement beyond chance. Overall, the results indicate that model selection is driven by incremental but consistent improvements in multiple metrics rather than a single dominant measure.
+
+### ROC Curves 
+
+This figure shows the Receiver Operating Characteristic (ROC) curves for the tuned Random Forest and RBF-SVM models evaluated on the test set. The ROC curves illustrate the trade-off between true positive rate and false positive rate across all possible classification thresholds.
+
+```{r, echo=FALSE}
+plot_roc <- function(pred_df, model_name){
+roc_curve(pred_df, truth = truth, .pred_Unhealthy) %>%
+ggplot(aes(x = 1 - specificity, y = sensitivity)) +
+geom_path() +
+geom_abline(lty = 2) +
+coord_equal() +
+labs(title = paste("ROC Curve -", model_name), x = "False Positive Rate", y = "True Positive Rate") +
+theme_minimal()
+}
+
+roc_all <- bind_rows(
+  out_rf$pred  %>% mutate(model = "Random Forest (tuned)"),
+  out_svm$pred %>% mutate(model = "SVM RBF (tuned)")
+)
+
+roc_curves <- roc_all %>%
+  group_by(model) %>%
+  roc_curve(truth = truth, .pred_Unhealthy)
+
+
+ggplot(roc_curves, aes(x = 1 - specificity, y = sensitivity, color = model)) +
+  geom_path(size = 1) +
+  geom_abline(linetype = "dashed", color = "gray50") +
+  coord_equal() +
+  labs(
+    title = "ROC Curves – Test Set",
+    x = "False Positive Rate",
+    y = "True Positive Rate",
+    color = "Model"
+  ) +
+  theme_minimal()
+
+```
+
+**Interpretation** — Both the tuned Random Forest and RBF-SVM exhibit strong discrimination performance on the test set, with ROC curves lying well above the diagonal reference line, indicating substantially better-than-random classification. The two curves largely overlap across most false positive rate values, suggesting comparable ranking ability. Random Forest shows a slightly higher true positive rate at low false positive rates, while differences between models remain marginal overall. These results indicate that performance differences are small and that discrimination alone is not sufficient to clearly favor one model over the other.
+
+# Model Explainability and Feature Effects
+
+This section applies explainable AI techniques to interpret the Random Forest model at both the global and local levels. Permutation feature importance is used to assess which predictors contribute most to overall model performance, partial dependence plots illustrate how specific variables influence predictions on average, and local explanation methods (SHAP and Break Down) provide instance-level insight into individual predictions.
+
+### feature Importance (Random Forest vs SVM)
+
+```{r, echo=FALSE}
+
+prob_unhealthy <- function(model, newdata){
+  as.numeric(predict(model, newdata, type = "prob")$.pred_Unhealthy)
+}
+
+x_tv <- train_valid %>% dplyr::select(-all_of(TARGET))
+y_tv <- as.numeric(train_valid[[TARGET]] == "Unhealthy")
+
+exp_rf <- DALEX::explain(
+  model = final_rf,
+  data  = x_tv,
+  y     = y_tv,
+  predict_function = prob_unhealthy,
+  label = "Random Forest",
+  verbose = FALSE
+)
+
+exp_svm <- DALEX::explain(
+  model = final_svm,
+  data  = x_tv,
+  y     = y_tv,
+  predict_function = prob_unhealthy,
+  label = "SVM (RBF)",
+  verbose = FALSE
+)
+
+fi_rf <- ingredients::feature_importance(
+  exp_rf,
+  loss_function = loss_root_mean_square,
+  type = "difference",
+  B = 30
+)
+
+fi_svm <- ingredients::feature_importance(
+  exp_svm,
+  loss_function = loss_root_mean_square,
+  type = "difference",
+  B = 30
+)
+
+p_rf <- plot(fi_rf) +
+  ggplot2::labs(title = "Random Forest")
+
+p_svm <- plot(fi_svm) +
+  ggplot2::labs(title = "SVM (RBF)")
+
+p_rf | p_svm
+```
+
+#### Key Observatoins
+
+1. Chest pain type (cp)
+
+    - Most important predictor in both Random Forest and SVM
+
+    - Largest increase in error when permuted
+
+    - Confirms strong clinical relevance of chest pain characteristics
+
+2. Exercise-induced angina (exang)
+
+    - Second most important feature in both models
+
+    - Indicates the importance of symptoms triggered by physical activity
+
+3. Data source (source)
+
+    - High importance in both models
+
+    - Suggests possible cohort or acquisition-related effects
+
+    - Should be interpreted cautiously as a potential confounder
+
+4. Sex
+
+    - Moderate importance across both models
+
+    - Consistent with known sex-based differences in heart disease risk
+
+5. Differences between models
+
+    - Random Forest distributes importance across many variables
+
+    - SVM concentrates importance on a small number of strong predictors
+
+    - Reflects different learning mechanisms (ensemble trees vs. kernel methods)
+
+6. Secondary clinical variables
+
+    - oldpeak, chol, thalach, and age contribute more in Random Forest
+
+    - These variables have limited marginal importance in the SVM model
+
+7. Low-importance features
+
+    - fbs, restecg, slope, and trestbps show minimal impact in both models
+
+    - Indicates limited standalone predictive power after accounting for major symptoms
+
+8. Overall conclusion
+
+    - Both models identify the same core predictors
+
+    - Agreement across models increases robustness and interpretability
+
+    - Results are not driven by model-specific artifacts
+
+
+### SHAP Plot (Random Forest vs SVM)
+
+```{r, echo=FALSE}
+one_patient <- test %>%
+  dplyr::select(-all_of(TARGET)) %>%
+  dplyr::slice(1)
+
+shap_rf <- DALEX::predict_parts(
+  explainer = exp_rf,
+  new_observation = one_patient,
+  type = "shap"
+)
+
+shap_svm <- DALEX::predict_parts(
+  explainer = exp_svm,
+  new_observation = one_patient,
+  type = "shap"
+)
+
+p_shap_rf <- plot(shap_rf) +
+  ggplot2::labs(title = "(SHAP) – Random Forest")
+
+p_shap_svm <- plot(shap_svm) +
+  ggplot2::labs(title = "(SHAP) – SVM (RBF)")
+
+p_shap_rf | p_shap_svm
+```
+
+#### Key Observations
+
+- Low maximum heart rate (thalach = 108) increases predicted risk for this patient, highlighting reduced exercise capacity as an important individual-level factor.
+
+- ST depression (oldpeak = 1.5) shows a noticeable positive contribution for this patient, with a stronger local effect in the Random Forest model.
+
+- Cholesterol (chol = 286) slightly reduces the predicted risk, indicating a mild protective effect for this specific individual.
+
+- Resting blood pressure (trestbps = 160) has a negligible contribution, suggesting limited relevance for this patient once other symptoms are considered.
+
+- Local explanations reveal how secondary variables interact for this specific case, even when their global importance is low.
+
+
+### PDP: Age (Random Forest vs SVM)
+
+```{r, echo=FALSE}
+pdp_age_rf <- ingredients::partial_dependence(
+  exp_rf,
+  variables = "age"
+)
+
+pdp_age_svm <- ingredients::partial_dependence(
+  exp_svm,
+  variables = "age"
+)
+
+
+p_age_rf <- plot(pdp_age_rf) +
+  ggplot2::labs(title = "PDP: Age – RF")
+
+p_age_svm <- plot(pdp_age_svm) +
+  ggplot2::labs(title = "PDP: Age – SVM")
+
+p_age_rf | p_age_svm
+```
+
+#### Key Observations
+
+- Age has a positive effect on predicted heart disease risk in both models, meaning risk increases as age increases.
+
+- Random Forest shows a non-linear relationship:
+
+    - Risk increases slowly up to around 45–50 years
+
+    - A sharp increase occurs between ~50 and 60
+
+    - After ~65, the effect plateaus or slightly declines
+
+    - Suggests threshold effects and interactions with other variables
+
+- SVM shows a smooth, almost linear increase:
+
+    - Risk increases steadily across the entire age range
+
+    - No clear plateaus or sharp jumps
+
+    - Reflects the smoother decision boundary of the RBF kernel
+
+- Magnitude of age effect differs between models:
+
+    - Random Forest predicts a narrower range of probabilities
+
+    - SVM shows a stronger and more monotonic influence of age
+
+- Middle-to-older ages (≈50+) are the most influential range in both models
+
+- Model behavior insight:
+
+    - Random Forest captures localized, nonlinear age effects
+
+    - SVM treats age as a globally increasing risk factor
+    
+
+
+# Data Sources and Acknowledgements
+
+The dataset used in this study originates from the Cleveland Heart Disease Database, which has been widely used in medical research and machine learning applications. Data collection involved multiple medical institutions, including:
+
+- Hungarian Institute of Cardiology (Budapest, Hungary)  
+- University Hospital Zurich (Zurich, Switzerland)  
+- University Hospital Basel (Basel, Switzerland)  
+- Long Beach Veterans Affairs Medical Center (California, USA)  
+- Cleveland Clinic Foundation (Ohio, USA)
+
+Several foundational studies based on this dataset were conducted by Robert Detrano, M.D., Ph.D., and colleagues, whose work established the clinical relevance of these variables for heart disease diagnosis.
+
+The version of the dataset used in this project was accessed through Kaggle, where it is curated and made publicly available for research and educational purposes.
+
+# References
+
+1. Detrano, R., Janosi, A., Steinbrunn, W., Pfisterer, M., Schmid, J. J., Sandhu, S., Guppy, K. H., Lee, S., & Froelicher, V. (1989).  
+   *International application of a new probability algorithm for the diagnosis of coronary artery disease.*  
+   American Journal of Cardiology, 64(5), 304–310.
+
+2. Kaggle. (n.d.).  
+   *Heart Disease Dataset.*  
+   https://www.kaggle.com/datasets/redwankarimsony/heart-disease-data
+
+3. Kuhn, M., & Wickham, H. (2020).  
+   *Tidymodels: A collection of packages for modeling and machine learning using tidyverse principles.*  
+   https://www.tidymodels.org/
+
+4. Biecek, P., & Burzykowski, T. (2021).  
+   *Explanatory Model Analysis: Explore, Explain, and Examine Predictive Models.*  
+   Chapman and Hall/CRC.
+
+5. Molnar, C. (2023).  
+   *Interpretable Machine Learning: A Guide for Making Black Box Models Explainable.*  
+   https://christophm.github.io/interpretable-ml-book/
+
+
